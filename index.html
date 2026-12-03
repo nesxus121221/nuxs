@@ -1998,7 +1998,7 @@ async function aiConnect(cfg,opts={}){
    - Privacy: coordinates stay on-device (used only for the weather call). The AI model only ever gets
      city/region/country, and only when the question actually needs a place (weather, nearby, "where am I"...). */
 const NUXS_GEO_KEY='nuxs_geo_cache_v2';
-let nuxsGeo=null,nuxsGeoBusy=null;
+let nuxsGeo=null,nuxsGeoBusy=null,nuxsGeoDiag={};
 try{nuxsGeo=JSON.parse(localStorage.getItem(NUXS_GEO_KEY)||'null');}catch{}
 function nuxsIsAr(){try{return nuxsLanguage==='ar';}catch{return /^ar/i.test(navigator.language||'');}}
 function nuxsTZ(){try{return Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';}catch{return 'UTC';}}
@@ -2014,7 +2014,7 @@ function nuxsNowInfo(){
 }
 function nuxsGeoFresh(maxAge){return !!(nuxsGeo&&nuxsGeo.ts&&(Date.now()-nuxsGeo.ts)<maxAge);}
 function nuxsGeoSave(g){nuxsGeo=g;try{localStorage.setItem(NUXS_GEO_KEY,JSON.stringify(g));}catch{}}
-function nuxsForgetLocation(){nuxsGeo=null;try{localStorage.removeItem(NUXS_GEO_KEY);}catch{}}
+function nuxsForgetLocation(){nuxsGeo=null;nuxsGeoDiag={};try{localStorage.removeItem(NUXS_GEO_KEY);}catch{}}
 async function nuxsJSON(url,ms){
  const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms||6000);
  try{const r=await fetch(url,{signal:ac.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json();}
@@ -2045,37 +2045,83 @@ async function nuxsIPGeo(){
   if(d&&d.latitude&&d.longitude)return {lat:+(+d.latitude).toFixed(3),lon:+(+d.longitude).toFixed(3),city:d.city||'',region:d.region||'',country:d.country||'',cc:d.country_code||''};
  }catch{}
  try{
+  const d=await nuxsJSON('https://ipapi.co/json/');
+  if(d&&d.latitude&&d.longitude)return {lat:+(+d.latitude).toFixed(3),lon:+(+d.longitude).toFixed(3),city:d.city||'',region:d.region||'',country:d.country_name||'',cc:d.country_code||''};
+ }catch{}
+ try{
+  const d=await nuxsJSON('https://freeipapi.com/api/json');
+  if(d&&d.latitude&&d.longitude)return {lat:+(+d.latitude).toFixed(3),lon:+(+d.longitude).toFixed(3),city:d.cityName||'',region:d.regionName||'',country:d.countryName||'',cc:d.countryCode||''};
+ }catch{}
+ try{
   const d=await nuxsJSON('https://ipwho.is/');
   if(d&&d.success!==false&&d.latitude)return {lat:+(+d.latitude).toFixed(3),lon:+(+d.longitude).toFixed(3),city:d.city||'',region:d.region||'',country:d.country||'',cc:d.country_code||''};
  }catch{}
  return null;
 }
 /* Returns {lat,lon,city,region,country,cc,src:'GPS'|'IP',ts} or null. Cached 10 min, so moving to a new place refreshes it. */
+async function nuxsTzGeo(){
+ const tz=nuxsTZ();if(!tz||tz==='UTC'||tz.indexOf('/')<0)return null;
+ const name=tz.split('/').pop().replace(/_/g,' ');
+ try{
+  const d=await nuxsJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=en&format=json`);
+  const r=d&&d.results&&d.results[0];
+  if(r)return {lat:+(+r.latitude).toFixed(3),lon:+(+r.longitude).toFixed(3),city:r.name||name,region:r.admin1||'',country:r.country||'',cc:r.country_code||''};
+ }catch{}
+ return {lat:null,lon:null,city:name,region:'',country:'',cc:''};
+}
+function nuxsGeoConsent(){try{return localStorage.getItem('nuxs_geo_consent')||'';}catch{return '';}}
+function nuxsSetConsent(v){try{localStorage.setItem('nuxs_geo_consent',v);}catch{}}
 async function nuxsGetLocation(opts){
  opts=opts||{};
- if(!opts.force&&nuxsGeoFresh(opts.maxAge||600000))return nuxsGeo;
+ if(!opts.force&&nuxsGeo&&nuxsGeo.pinned)return nuxsGeo;
+ const consent=!!opts.consent||nuxsGeoConsent()==='granted';
+ if(!consent){
+  /* No permission given: never touch GPS or IP services. Only a rough city guess from the device timezone. */
+  if(nuxsGeoFresh(600000))return nuxsGeo;
+  const t=await nuxsTzGeo();
+  if(t){const g={...t,src:'timezone',ts:Date.now()};nuxsGeoSave(g);return g;}
+  return nuxsGeo;
+ }
+ if(!opts.force&&nuxsGeoFresh(opts.maxAge||600000)&&nuxsGeo.src!=='timezone')return nuxsGeo;
  if(nuxsGeoBusy)return nuxsGeoBusy;
  nuxsGeoBusy=(async()=>{
   const lang=nuxsIsAr()?'ar':'en';let g=null;
+  nuxsGeoDiag={};
   try{
    const p=await nuxsGPS();
    const lat=+p.coords.latitude.toFixed(3),lon=+p.coords.longitude.toFixed(3);
    g={lat,lon,src:'GPS',ts:Date.now(),...(await nuxsReverse(lat,lon,lang))};
-  }catch{}
+   nuxsGeoDiag.gps='ok';
+  }catch(e){
+   nuxsGeoDiag.gps=(e&&e.code===1)?'denied':(e&&e.code===2)?'unavailable':(e&&e.code===3)?'timeout':((e&&e.message)||'error');
+   try{if(location.protocol==='file:')nuxsGeoDiag.gps+=' (opened from file:// — Chrome blocks GPS here)';}catch{}
+  }
   if(!g){
    const ip=await nuxsIPGeo();
+   nuxsGeoDiag.ip=ip?'ok':'failed (blocked or offline)';
    if(ip){
     if(!ip.city||nuxsIsAr()){const r=await nuxsReverse(ip.lat,ip.lon,lang);ip.city=r.city||ip.city;ip.region=r.region||ip.region;ip.country=r.country||ip.country;}
     g={...ip,src:'IP',ts:Date.now()};
    }
+  }
+  if(!g){
+   const t=await nuxsTzGeo();
+   if(t){g={...t,src:'timezone',ts:Date.now()};nuxsGeoDiag.tz='ok';}
   }
   if(g){nuxsGeoSave(g);return g;}
   return nuxsGeo;
  })();
  try{return await nuxsGeoBusy;}finally{nuxsGeoBusy=null;}
 }
+async function nuxsSetManualLocation(name){
+ const d=await nuxsJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=${nuxsIsAr()?'ar':'en'}&format=json`);
+ const r=d&&d.results&&d.results[0];if(!r)return null;
+ const g={lat:+(+r.latitude).toFixed(3),lon:+(+r.longitude).toFixed(3),city:r.name||name,region:r.admin1||'',country:r.country||'',cc:r.country_code||'',src:'manual',ts:Date.now(),pinned:true};
+ nuxsGeoSave(g);return g;
+}
 function nuxsPlaceName(g){return g?[g.city,g.region&&g.region!==g.city?g.region:'',g.country].filter(Boolean).join(', '):'';}
-const NUXS_LOC_RE=/weather|forecast|temperature|rain|nearby|near me|around me|closest|nearest|where am i|my location|my city|local time|prayer|طقس|الجو|درجة الحرار|درجه الحرار|حرار|مطر|قريب|جنبي|حواليا|حولي|اقرب|أقرب|مكاني|موقعي|انا فين|أنا فين|فين انا|مدينتي|منطقتي|الصلاة|الصلاه|اذان|أذان|مواقيت|صيدلي|مطعم|ازاي اروح|طريق/i;
+const NUXS_LOC_RE=/weather|forecast|temperature|rain|nearby|near me|around me|closest|nearest|where am i|my location|my city|local time|prayer|طقس|الجو|درجة الحرار|درجه الحرار|حرار|مطر|قريب|جنبي|حواليا|حولي|اقرب|أقرب|مكاني|موقعي|انا فين|أنا فين|فين انا|مدينتي|منطقتي|الصلاة|الصلاه|اذان|أذان|مواقيت|صيدلي|مطعم|ازاي اروح|طريق|هنا|بلدي|محافظتي|my area|what city|which city|what country|انا في اي|أنا في أي/i;
+const NUXS_WHEREAMI_RE=/^(where am i|what'?s my location|what is my location|my location|where are we|انا فين|أنا فين|فين انا|فين أنا|فين مكاني|مكاني فين|ايه مكاني|إيه مكاني|مكاني|مكاني الحالي|موقعي|موقعي الحالي|ما هو موقعي|ايه موقعي|إيه موقعي)$/i;
 const NUXS_WEATHER_RE=/weather|forecast|temperature|rain|طقس|الجو|درجة الحرار|درجه الحرار|حرار|مطر/i;
 const NUXS_FX_RE=/dollar|usd|euro|eur\b|exchange rate|currency|دولار|يورو|سعر الصرف|الجنيه|جنيه|ريال|درهم/i;
 const NUXS_NEWS_RE=/news|breaking|happened|latest|just now|عاجل|اخبار|أخبار|حصل|حصلت|اتحل|آخر|اخر|جديد/i;
@@ -2119,12 +2165,60 @@ async function rsNews(kind,q,sig){
 }
 
 function nuxsTimeLocCtx(needLoc,geo){
- const n=nuxsNowInfo();
- let s=`The user's current local date and time is ${n.local} (timezone ${n.tz}, ${n.utc}). Today's date for the user is ${n.date}; always use this timezone for "today", "now", "tomorrow" and times.`;
+ const n=nuxsNowInfo(),consent=nuxsGeoConsent()==='granted';
+ let s=`The user's current local date and time is ${n.local} (timezone ${n.tz}, ${n.utc}). Today's date for the user is ${n.date}; always use this timezone for "today", "now", "tomorrow" and times. Your training knowledge ends before today: for anything recent, rely on the search results attached to the message, and if there are none say you cannot verify it instead of denying it happened.`;
  if(needLoc){
-  s+=geo&&nuxsPlaceName(geo)?` The user's current approximate location (from ${geo.src==='GPS'?'device GPS':'IP address'}) is ${nuxsPlaceName(geo)}. Use it for weather, nearby places and local questions, and say which place you assumed. Never reveal exact coordinates.`:` The user's location could not be determined (permission denied or offline). Do NOT guess a city: ask the user which city they mean.`;
+  if(geo&&nuxsPlaceName(geo)){
+   const how=geo.src==='GPS'?'device GPS, the user allowed it':geo.src==='manual'?'a city the user set manually':geo.src==='timezone'?'the device timezone only, very rough':'IP address, approximate';
+   s+=` The user's current location (from ${how}) is ${nuxsPlaceName(geo)}. Use it for weather, nearby places and local questions, and say which place you assumed. Never reveal exact coordinates.`;
+   if(!consent)s+=` Location sharing is NOT enabled, so treat this place as a rough guess and suggest the user press the "📍 Allow" button above the chat (or type /location followed by their city) for exact local answers.`;
+  }else{
+   s+=` The user's location is unknown. Do NOT guess a city: ask which city they mean, and tell them to press the "📍 Allow" button above the chat or type /location followed by their city name.`;
+  }
  }
  return s;
+}
+/* Location permission bar shown at the top of the JARVIS chat. */
+function nuxsLocationBar(w,anchor){
+ const ar=nuxsIsAr(),T=(a,e)=>ar?a:e;
+ const bar=document.createElement('div');
+ bar.className='nuxs-loc-bar';
+ bar.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 10px;margin:0 0 8px;border:1px solid rgba(101,244,255,.25);border-radius:12px;background:rgba(1,8,20,.55);font-size:12px';
+ anchor.parentNode.insertBefore(bar,anchor);
+ const mk=(label,fn)=>{const b=document.createElement('button');b.type='button';b.className='btn';b.textContent=label;b.onclick=fn;return b;};
+ const srcLabel=g=>g.src==='GPS'?'GPS':g.src==='manual'?T('اخترتها بنفسك','set by you'):g.src==='timezone'?T('تقريبي جدًا','very rough'):T('تقريبي (IP)','approx. (IP)');
+ let busy=false;
+ const run=async opts=>{
+  if(busy)return;busy=true;render(T('📍 بحدد مكانك… (لو المتصفح سألك اختار Allow)','📍 Detecting… (choose Allow if the browser asks)'));
+  try{await nuxsGetLocation(opts);}catch{}
+  busy=false;render();
+ };
+ const allow=()=>{nuxsSetConsent('granted');run({force:true,consent:true});};
+ const changeCity=async()=>{
+  const v=prompt(T('اكتب اسم مدينتك (مثلًا: القاهرة):','Type your city (e.g. Cairo):'),'');
+  if(!v||!v.trim())return;
+  let g=null;try{g=await nuxsSetManualLocation(v.trim());}catch{}
+  if(!g)nuxsToast(T('معرفتش ألاقي المدينة دي — جرّب الاسم بالإنجليزي','City not found — try the English name'));
+  render();
+ };
+ function render(status){
+  const c=nuxsGeoConsent();bar.textContent='';
+  const msg=document.createElement('span');msg.style.flex='1 1 190px';
+  if(status){msg.textContent=status;bar.append(msg);return;}
+  if(c==='granted'){
+   const g=nuxsGeo;
+   msg.textContent=g&&nuxsPlaceName(g)?`📍 ${nuxsPlaceName(g)} · ${srcLabel(g)}${g.src==='GPS'||g.src==='manual'?'':T(' — اضغط «غيّر المدينة» لو غلط',' — tap “Change city” if wrong')}`:T('📍 الموقع مفعّل لكن معرفتش أحدده — اضغط «غيّر المدينة»','📍 Location is on but could not be detected — tap “Change city”');
+   bar.append(msg,mk(g&&g.pinned?T('↻ تلقائي','↻ Auto'):T('↻ تحديث','↻ Refresh'),()=>{if(nuxsGeo)nuxsGeo.pinned=false;run({force:true,consent:true});}),mk(T('✎ غيّر المدينة','✎ Change city'),changeCity),mk(T('إيقاف','Turn off'),()=>{nuxsSetConsent('denied');nuxsForgetLocation();render();}));
+  }else if(c==='denied'){
+   msg.textContent=T('📍 مشاركة الموقع متوقفة.','📍 Location sharing is off.');
+   bar.append(msg,mk(T('تفعيل','Turn on'),allow));
+  }else{
+   msg.textContent=T('📍 تسمح لـ JARVIS يعرف مكانك؟ عشان الطقس والأماكن القريبة وإجابات تناسب مدينتك. المتصفح هيطلب منك تأكيد. المدينة بس هي اللي بتتبعت للموديل، مش الإحداثيات.','📍 Allow JARVIS to know where you are? For weather, nearby places and local answers. Your browser will ask you to confirm. Only the city name is sent to the model, never coordinates.');
+   bar.append(msg,mk(T('✓ اسمح','✓ Allow'),allow),mk(T('مش دلوقتي','Not now'),()=>{nuxsSetConsent('denied');render();}));
+  }
+ }
+ render();
+ if(nuxsGeoConsent()==='granted')run({maxAge:300000});
 }
 /* ====================== NUXS RESEARCH ENGINE ======================
    Searches several sources in parallel BEFORE the model answers, then forces the model to answer from them with citations.
@@ -2182,7 +2276,7 @@ async function rsResearch(q,{signal,onStatus}={}){
  say(ar?'🧠 بحلل السؤال…':'🧠 Planning the searches…');
  let queries=[q.slice(0,140)];
  if(state.aiConfig.endpoint){const plan=await rsPlan(q,signal);queries=[...new Set([...queries,...plan])].slice(0,3);}
- const FRESH=/weather|forecast|breaking|happened|طقس|الجو|عاجل|حصل|world cup|كاس العالم|كأس العالم|champion|winner|who won|final|score|result|latest|current|today|now|price|election|news|نتيجة|نتايج|مين كسب|مين فاز|بطل|اخر|آخر|حاليا|دلوقتي|النهاردة|اليوم|سعر|انتخابات|اخبار|أخبار|\b20[2-9]\d\b/i;
+ const FRESH=/who is|who was|when did|when is|how much|how many|release|season|match|update|new\b|مين هو|مين هي|مين رئيس|امتى|متى|كام|اصدار|إصدار|موسم|مباراة|ماتش|تحديث|جديد|weather|forecast|breaking|happened|طقس|الجو|عاجل|حصل|world cup|كاس العالم|كأس العالم|champion|winner|who won|final|score|result|latest|current|today|now|price|election|news|نتيجة|نتايج|مين كسب|مين فاز|بطل|اخر|آخر|حاليا|دلوقتي|النهاردة|اليوم|سعر|انتخابات|اخبار|أخبار|\b20[2-9]\d\b/i;
  const fresh=FRESH.test(q)||NUXS_NEWS_RE.test(q),yr=nuxsNowInfo().year;
  if(fresh){queries=queries.map(x=>/\b20\d\d\b/.test(x)?x:x+' '+yr);if(queries.length<4)queries.push(q.slice(0,120));queries=[...new Set(queries)].slice(0,4);}
  const tech=/code|error|bug|\bapi\b|javascript|python|java\b|css|html|sql|linux|docker|git\b|react|node|exception|برمج|كود|خطأ|ايرور/i.test(q)||state.settings.persona==='coder';
@@ -2390,9 +2484,19 @@ async function generateRealAIResponse(prompt){
   try{return `Result: ${expr} = ${safeEvaluateMath(expr)}`;}
   catch(e){return `Math Error: ${e.message}`;}
  }
- if(q==='/location'||q==='/موقعي'){
-  const g=await nuxsGetLocation({force:true}),n=nuxsNowInfo(),ar=nuxsIsAr();
-  return g?`📍 ${nuxsPlaceName(g)||'—'}\n${ar?'المصدر':'Source'}: ${g.src==='GPS'?(ar?'GPS الجهاز':'Device GPS'):(ar?'عنوان الـ IP (تقريبي)':'IP address (approximate)')}\n🕒 ${n.local}\n🌐 ${n.tz} (${n.utc})`:`🕒 ${n.local}\n🌐 ${n.tz} (${n.utc})\n${ar?'⚠️ معرفتش أحدد مكانك — اسمح للمتصفح بالوصول للموقع (أيقونة 🔒 جنب الرابط).':'⚠️ Could not determine your location — allow location access for this site (🔒 icon next to the address bar).'}`;
+ if(/^\/(location|موقعي)(\s|$)/i.test(q)||NUXS_WHEREAMI_RE.test(q.replace(/[؟?!.\s]+$/,'').trim())){
+  const ar=nuxsIsAr(),arg=/^\//.test(q)?q.replace(/^\/\S+\s*/,'').trim():'',n=nuxsNowInfo();let g=null,note='';
+  if(!arg&&nuxsGeoConsent()==='denied')return ar?'📍 مشاركة الموقع متوقفة. فعّلها من زرار «تفعيل» فوق الشات، أو اكتب /location ومعاها اسم مدينتك.':'📍 Location sharing is off. Turn it on with the button above the chat, or type /location followed by your city.';
+  if(/^(auto|تلقائي)$/i.test(arg)){if(nuxsGeoConsent()==='denied')return ar?'📍 مشاركة الموقع متوقفة. فعّلها من الزرار فوق الشات الأول.':'📍 Location sharing is off. Turn it on from the button above the chat first.';if(nuxsGeo)nuxsGeo.pinned=false;g=await nuxsGetLocation({force:true,consent:true});}
+  else if(arg){
+   try{g=await nuxsSetManualLocation(arg);}catch{}
+   if(!g)return ar?`⚠️ معرفتش ألاقي "${arg}". جرّب اسم المدينة بالإنجليزي، مثلًا: /location Cairo`:`⚠️ Couldn't find "${arg}". Try the English city name, e.g. /location Cairo`;
+  }else{g=(nuxsGeo&&nuxsGeo.pinned)?nuxsGeo:await nuxsGetLocation({force:true,consent:true});}
+  const srcName=!g?'—':g.src==='GPS'?(ar?'GPS الجهاز':'Device GPS'):g.src==='manual'?(ar?'اتحدد يدويًا':'Set manually'):g.src==='timezone'?(ar?'المنطقة الزمنية للجهاز (تقريبي جدًا)':'Device timezone (very rough)'):(ar?'عنوان الـ IP (تقريبي وممكن يبان في مدينة تانية)':'IP address (approximate, can show a nearby city)');
+  const d=nuxsGeoDiag||{};
+  const diag=(!g||g.src!=='GPS')&&(d.gps||d.ip)?`\n🔧 GPS: ${d.gps||'—'} · IP: ${d.ip||'—'}${d.tz?' · TZ: '+d.tz:''}`:'';
+  const tip=g&&(g.src==='IP'||g.src==='timezone')?(ar?'\n💡 لو المدينة غلط: اكتب /location القاهرة (أو أي مدينة) وهتتثبت. للرجوع للتلقائي: /location auto':'\n💡 Wrong city? Type /location Cairo (any city) to pin it. Back to automatic: /location auto'):'';
+  return g?`📍 ${nuxsPlaceName(g)||'—'}\n${ar?'المصدر':'Source'}: ${srcName}${diag}\n🕒 ${n.local}\n🌐 ${n.tz} (${n.utc})${tip}`:`🕒 ${n.local}\n🌐 ${n.tz} (${n.utc})\n${ar?'⚠️ معرفتش أحدد مكانك تلقائيًا.':'⚠️ Could not detect your location automatically.'}${diag}\n${ar?'اكتب /location ومعاها اسم مدينتك، مثلًا: /location القاهرة':'Type /location followed by your city, e.g. /location Cairo'}`;
  }
  if(q==='/ping'){
   await probeNetwork();
@@ -2404,8 +2508,8 @@ async function generateRealAIResponse(prompt){
  }
 
  if(state.aiConfig.endpoint){
-  const needLoc=nuxsNeedsLocation(q);let geo=nuxsGeo;
-  if(needLoc){try{if(window.__nuxsStatus)window.__nuxsStatus(nuxsIsAr()?'📍 بحدد مكانك…':'📍 Finding your location…');geo=await nuxsGetLocation();}catch{}}
+  const needLoc=nuxsGeoConsent()==='granted'||nuxsNeedsLocation(q);let geo=nuxsGeo;
+  if(needLoc){try{if(window.__nuxsStatus&&!nuxsGeoFresh(300000))window.__nuxsStatus(nuxsIsAr()?'📍 بحدد مكانك…':'📍 Finding your location…');geo=await nuxsGetLocation({maxAge:300000});}catch{}}
   const sysCtx=`${NUXS_PERSONAS[state.settings.persona]||NUXS_PERSONAS.assistant} You are JARVIS, the AI assistant built into NUXS OS. Reply in the user's language; if the user writes Arabic, answer in clear, friendly Arabic (Egyptian tone is fine). Be accurate and concise, use short lists or code blocks when useful. ${nuxsTimeLocCtx(needLoc,geo)} IMPORTANT: your training data ends before today, so events may have happened that you know nothing about (sports tournaments such as the World Cup, elections, releases, prices, news). NEVER say that an event has not happened, was not played, or does not exist just because you do not know about it. If you have no sourced information, say you cannot verify anything after your knowledge cutoff and suggest checking a live source. Live telemetry: CPU ${metrics.cpu}%, browser-tab memory ${metricSub.ram} (heap fill ${metrics.ram}%; real system RAM cannot be read from a browser), FPS ${fps}, cores ${cores}, ping ${lastPingStatus}, storage ${formatBytes(getStorageBytes())}. Files: ${state.files.filter(f=>!f.trashed).length}. Open missions: ${state.tasks.filter(t=>!t.done).map(t=>t.title).slice(0,8).join('; ')||'none'}. Saved memories: ${state.memory.slice(0,8).map(m=>m.text).join('; ')||'none'}. Only mention the telemetry or the user's data when relevant to the question.`;
   try{
    const sig=nuxsAbort?nuxsAbort.signal:undefined,doRs=rsEnabledFor(q);
@@ -2981,6 +3085,7 @@ const apps={
     const intro=T('أهلاً، أنا JARVIS داخل NUXS OS 👋\nأقدر أجاوب على أي سؤال لو الـ AI متصل، وأنفّذ أوامر النظام: افتح تطبيق، أنشئ مهمة، احفظ ذكرى، اسأل ملفاتك. اكتب /help لكل الأوامر.','Hi, I am JARVIS inside NUXS OS 👋\nOnce an AI provider is connected I can answer anything, and I run system commands: open apps, create tasks, save memories, ask your files. Type /help for all commands.');
     addMsg('bot',intro,{noActions:true});
     state.chat.slice(-12).forEach(m=>addMsg(m.role,m.content));
+    try{nuxsLocationBar(w,c);}catch(e){}
 
     const setBusy=v=>{busy=v;btn.textContent=v?T('■ إيقاف','■ Stop'):T('إرسال','Send');btn.classList.toggle('stop',v);};
     window.ask=async q=>{
